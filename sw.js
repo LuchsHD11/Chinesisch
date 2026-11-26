@@ -1,4 +1,4 @@
-const CACHE = "zika-v31";
+const CACHE = "zika-v34";
 const CORE = ["./", "index.html", "hanzi-writer.min.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE))); self.skipWaiting(); });
 self.addEventListener("activate", e => {
