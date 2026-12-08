@@ -702,7 +702,9 @@ const mkCards = D => { const out = []; D.forEach(L => {
   (L.u || []).forEach(([id,h,p,e,k,b]) => out.push({id,h,p,e,k,b,l:L.nr,nr:+id.split("-")[1],u:true})); }); return out; };
 const CARDS = mkCards(DATA);
 /* Vokabelliste: alle Wörter aus Buch und Vorlesung (gleiche Wörter einmal, in der Fassung des aktuellen Lernstoffs) */
-const ALLC = (() => { const ids = new Set(CARDS.map(c => c.id)); return [...CARDS, ...mkCards(LECT ? DATA_B : DATA_V).filter(c => !ids.has(c.id))]; })();
+const ALLC = (() => { const ids = new Set(CARDS.map(c => c.id)), same = new Set(CARDS.map(c => c.h + "|" + c.l + "|" + !!c.u));
+  /* gleiches Wort in derselben Lektion nur einmal (die Lehrerin führt z. B. 就 und 找 zweimal auf) */
+  return [...CARDS, ...mkCards(LECT ? DATA_B : DATA_V).filter(c => !ids.has(c.id) && !same.has(c.h + "|" + c.l + "|" + !!c.u))]; })();
 const THA = {n: TH.n, o: Object.assign({}, (LECT ? TH_B : TH_V).o, TH.o)};
 const exOf = id => EX[id] || EX_B[id] || EX_V[id];
 /* Ü = Übungswortschatz: eigene Unterlektion, getrennt an- und abwählbar */
@@ -1184,6 +1186,55 @@ document.addEventListener("keydown", e => {
 /* --- Vokabelliste mit Suche --- */
 const norm = s => plain(s).replace(/[\s'’-]/g, "");
 let listBuilt = false;
+/* --- Sortierung der Vokabelliste: Kursreihenfolge, Namen und Zahlen zusammen, Grundwort vor Zusammensetzung --- */
+const NUMV = {"零":0,"一":1,"二":2,"兩":2.5,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10,"百":100,"千":1000,"萬":10000};
+const NAME_TI = THA.n.indexOf("Namen");
+const isName = c => NAME_TI >= 0 && THA.o[c.id] && THA.o[c.id][0] === NAME_TI;
+const sortKind = c => NUMV[c.h] !== undefined ? "n" : isName(c) ? "p" : "";
+const partsOf = c => c.h.includes("…") ? c.h.split(/…+/).filter(Boolean) : formsOf(c.h);
+let BASE_L = null, BASE_T = null;
+/* Lektionen: aktueller Lernstoff in Kursreihenfolge; Wörter des anderen Lernstoffs neben ihren Nachbarn aus dessen Liste */
+function lessonBase(c){
+  if (!BASE_L){ BASE_L = new Map(CARDS.map((x, i) => [x.id, i]));
+    const oth = mkCards(LECT ? DATA_B : DATA_V);
+    oth.forEach((x, j) => { if (BASE_L.has(x.id)) return; let b = null;
+      for (let k = j - 1; k >= 0 && oth[k].l === x.l && b === null; k--) if (BASE_L.has(oth[k].id) && !oth[k].u === !x.u) b = BASE_L.get(oth[k].id) + 0.001 * (j - k);
+      for (let k = j + 1; k < oth.length && oth[k].l === x.l && b === null; k++) if (BASE_L.has(oth[k].id) && !oth[k].u === !x.u) b = BASE_L.get(oth[k].id) - 0.001 * (k - j);
+      BASE_L.set(x.id, b === null ? 1e6 + j : b); }); }
+  return BASE_L.get(c.id) ?? 1e7;
+}
+/* Themen: Themenreihenfolge; nachträglich ergänzte Vorlesungswörter neben ihren Nachbarn aus der Liste der Lehrerin */
+function themeBase(c, T){
+  const o = T.o[c.id]; if (!o) return 1e7; if (o[1] < 1000) return o[1];
+  if (!BASE_T) BASE_T = new Map();
+  const k = (T === THA ? "a" : "s") + c.id; if (BASE_T.has(k)) return BASE_T.get(k);
+  const v = mkCards(DATA_V), j = v.findIndex(x => x.id === c.id); let b = null;
+  for (let i = j - 1; i >= 0 && b === null; i--){ const q = T.o[v[i].id]; if (q && q[0] === o[0] && q[1] < 1000) b = q[1] + 0.001 * (j - i); }
+  for (let i = j + 1; i < v.length && b === null; i++){ const q = T.o[v[i].id]; if (q && q[0] === o[0] && q[1] < 1000) b = q[1] - 0.001 * (i - j); }
+  b = b === null ? o[1] : b; BASE_T.set(k, b); return b;
+}
+function smartSort(rows, base){
+  const anchor = {n: Infinity, p: Infinity};
+  rows.forEach(c => { const k = sortKind(c); if (k) anchor[k] = Math.min(anchor[k], base(c)); });
+  const key = c => { const k = sortKind(c); return k ? [anchor[k], k === "n" ? NUMV[c.h] : base(c)] : [base(c), 0]; };
+  const cmp = (a, b) => { const A = key(a), B = key(b); return A[0] - B[0] || A[1] - B[1]; };
+  const maxLen = c => Math.max(...partsOf(c).map(s => s.length));
+  /* Grundwort = längstes andere Wort der Gruppe, das im Wort steckt (Namen und Zahlen bleiben in ihrem Block) */
+  const parent = new Map();
+  rows.forEach(c => { if (sortKind(c)) return; const cf = partsOf(c); let best = null;
+    rows.forEach(o => { if (o === c || sortKind(o)) return; const of = partsOf(o);
+      if (!(of.some(x => cf.some(y => y !== x && y.includes(x))) && maxLen(o) < maxLen(c))) return;
+      /* längstes Teilwort; bei gleicher Länge das, mit dem das Wort anfängt (雞肉 → 雞), sonst das frühere */
+      const starts = x => partsOf(x).some(f => cf.some(y => y.startsWith(f)));
+      if (!best || maxLen(o) > maxLen(best) || (maxLen(o) === maxLen(best) && (starts(o) && !starts(best) || starts(o) === starts(best) && base(o) < base(best)))) best = o; });
+    if (best) parent.set(c, best); });
+  const kids = new Map(); parent.forEach((p, c) => { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(c); });
+  const out = [], seen = new Set();
+  const visit = c => { if (seen.has(c)) return; seen.add(c); out.push(c); (kids.get(c) || []).sort(cmp).forEach(visit); };
+  rows.filter(c => !parent.has(c)).sort(cmp).forEach(visit);
+  rows.forEach(visit);
+  return out;
+}
 let themeMix = null;   /* nicht gespeichert: beim Öffnen immer die feste Reihenfolge */
 const closeDetails = () => document.querySelectorAll(".vdetail").forEach(d => d.remove());
 function renderList(){
@@ -1209,11 +1260,12 @@ function renderList(){
   /* Mischen: zufällige Reihenfolge der Themen und der Wörter darin (Wörter bleiben in ihrem Thema) */
   const key = (k, def) => themeMix ? themeMix[k] : def;
   const groups = byTheme
-    ? LT.n.map((name, ti) => ({id: "vt" + ti, title: esc(name), ti, rows: LC.filter(c => LT.o[c.id] && LT.o[c.id][0] === ti && shown(c))
-        .sort((a, b) => key(a.id, LT.o[a.id][1]) - key(b.id, LT.o[b.id][1]))})).sort((a, b) => key("t" + a.ti, a.ti) - key("t" + b.ti, b.ti))
+    ? LT.n.map((name, ti) => { const rs = LC.filter(c => LT.o[c.id] && LT.o[c.id][0] === ti && shown(c));
+        return {id: "vt" + ti, title: esc(name), ti, rows: themeMix ? rs.sort((a, b) => key(a.id, 0) - key(b.id, 0)) : smartSort(rs, c => themeBase(c, LT))}; })
+        .sort((a, b) => key("t" + a.ti, a.ti) - key("t" + b.ti, b.ti))
     : DATA.flatMap(L => [[L, false], [L, true]]).map(([L, u]) => ({id: `vg${u ? "U" : ""}${L.nr}`, l: L.nr,
         title: u ? `Ü${L.nr} · Übungswortschatz zu Lektion ${L.nr}` : `Lektion ${L.nr} · <span lang="zh-Hant">${L.zh}</span> ${L.de}`,
-        rows: LC.filter(c => inGroup(c, L.nr, u) && shown(c))}));
+        rows: smartSort(LC.filter(c => inGroup(c, L.nr, u) && shown(c)), lessonBase)}));
   $("vlist").innerHTML = groups.map(g => { n += g.rows.length;
     return g.rows.length ? `<div class="vgroup" id="${g.id}"><h3>${g.title}${byTheme ? ` <span class="gn">${g.rows.length}</span>` : ""}</h3>` + g.rows.map(row).join("") + `</div>` : ""; }).join("");
   const go = g => { if (!g) return;   /* Überschrift direkt unter der festen Suchleiste */
