@@ -78,6 +78,9 @@ main{max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:20px;p
 @media (prefers-reduced-motion: reduce){.syncico[data-s="busy"] svg{animation:none}}
 body:has(#topbar:not([hidden])) .syncico{display:none}
 .gbtn{min-height:44px}
+.gsign{display:inline-flex;align-items:center;gap:12px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:11px 22px 11px 16px;font-size:16px;font-weight:600}
+.gsign svg{width:20px;height:20px;flex:none}
+.gsign:hover{border-color:var(--jade)}
 #acctRow{justify-content:flex-start;gap:10px;flex-wrap:wrap}
 .remopts{display:flex;flex-direction:column;gap:12px}
 .remrow{display:flex;align-items:center;gap:12px;font-size:15px}
@@ -838,13 +841,22 @@ function renderAcctStatus(){
   $("sync").textContent = acct ? "Dein Fortschritt wird über dein Google-Konto zwischen deinen Geräten abgeglichen."
     : "Dein Fortschritt wird in diesem Browser gespeichert. Mit „Sync mit Google“ oben gleicht er sich automatisch ab, sonst geht es über „Fortschritt übertragen“.";
 }
-let gisLoad = null;
+let gisLoad = null, tokenClient = null;
 const loadGIS = () => gisLoad || (gisLoad = new Promise((ok, no) => {
   const sc = document.createElement("script"); sc.src = "https://accounts.google.com/gsi/client"; sc.async = true;
   sc.onload = ok; sc.onerror = () => { gisLoad = null; no(new Error("Google-Anmeldung konnte nicht geladen werden")); };
   document.head.appendChild(sc);
 }));
-const isDark = () => document.documentElement.classList.contains("dark") || matchMedia("(prefers-color-scheme: dark)").matches;
+const GLOGO = '<svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.6 13.3l7.9 6.1C12.4 13.7 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.8c4.3-4 6.9-9.9 6.9-17.2z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.1C.9 16.6 0 20.2 0 24s.9 7.4 2.6 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.8c-2.1 1.4-4.8 2.3-8.5 2.3-6.3 0-11.6-4.2-13.5-10l-7.9 6.1C6.6 42.6 14.6 48 24 48z"/></svg>';
+async function prepGoogle(){
+  const cfg = await getCfg();
+  if (!cfg.clientId) throw new Error("Auf dem Server fehlt noch die Google-Client-ID");
+  await loadGIS();
+  if (!tokenClient) tokenClient = google.accounts.oauth2.initTokenClient({client_id: cfg.clientId, scope: "openid email profile",
+    callback: r => r && r.access_token ? onGoogleCred({access_token: r.access_token}) : setSyncState("off", "Anmeldung abgebrochen."),
+    error_callback: e => setSyncState("off", e && e.type === "popup_closed" ? "Anmeldung abgebrochen." : "Das Google-Fenster ließ sich nicht öffnen. Erlaube Pop-ups für diese Seite.")});
+  return tokenClient;
+}
 async function renderAcct(){
   const msg = $("acctMsg"), gb = $("gbtn");
   $("acctRow").hidden = !acct;
@@ -855,25 +867,24 @@ async function renderAcct(){
   }
   if (acct){
     msg.innerHTML = `Angemeldet als <b>${esc(acct.email || acct.name || "Google-Konto")}</b>. Der Fortschritt wird automatisch abgeglichen, wenn du lernst und wenn du die App öffnest.`;
-    gb.hidden = true; gb.innerHTML = ""; return;
+    gb.hidden = true; return;
   }
   msg.textContent = "Melde dich auf Handy und PC mit demselben Google-Konto an, dann gleicht sich dein Fortschritt automatisch ab. Gespeichert werden nur Lernstand und E-Mail-Adresse.";
   gb.hidden = false;
-  if (gb.dataset.done === (isDark() ? "d" : "l")) return;
-  try {
-    const cfg = await getCfg();
-    if (!cfg.clientId) throw new Error("Auf dem Server fehlt noch die Google-Client-ID");
-    await loadGIS();
-    google.accounts.id.initialize({client_id: cfg.clientId, callback: onGoogleCred, ux_mode: "popup", auto_select: false, itp_support: true});
-    gb.innerHTML = "";
-    google.accounts.id.renderButton(gb, {theme: isDark() ? "filled_black" : "outline", size: "large", shape: "pill", text: "signin_with", locale: "de", width: 260});
-    gb.dataset.done = isDark() ? "d" : "l";
-  } catch(e) { $("acctStatus").textContent = navigator.onLine ? e.message + "." : "Zum Anmelden brauchst du Internet."; }
+  if (!gb.firstChild){
+    gb.innerHTML = `<button class="gsign" id="gsign">${GLOGO}<span>Mit Google anmelden</span></button>`;
+    $("gsign").onclick = async () => {
+      if (!navigator.onLine){ $("acctStatus").textContent = "Zum Anmelden brauchst du Internet."; return; }
+      try { (tokenClient || await prepGoogle()).requestAccessToken({prompt: ""}); }
+      catch(e) { $("acctStatus").textContent = e.message + "."; }
+    };
+  }
+  prepGoogle().catch(e => { $("acctStatus").textContent = navigator.onLine ? e.message + "." : "Zum Anmelden brauchst du Internet."; });
 }
 async function onGoogleCred(resp){
   setSyncState("busy");
   try {
-    const r = await api("POST", "/auth", {credential: resp.credential});
+    const r = await api("POST", "/auth", resp.access_token ? {access_token: resp.access_token} : {credential: resp.credential});
     if (r.status !== 200) throw new Error(r.j.error || "Fehler " + r.status);
     acct = {token: r.j.token, email: r.j.email, name: r.j.name, v: 0}; saveAcct();
     renderAcct();
@@ -885,10 +896,9 @@ window.onGoogleCred = onGoogleCred;
 $("syncBtn").onclick = () => syncNow();
 $("logout").onclick = async () => {
   if (rem.on) await remDisable();
-  try { google.accounts.id.disableAutoSelect(); } catch(e) {}
   acct = null; saveAcct(); lastSync = 0;
   setSyncState("off", "Abgemeldet. Dein Fortschritt bleibt auf diesem Gerät erhalten.");
-  $("gbtn").dataset.done = ""; renderAcct(); renderRem();
+  renderAcct(); renderRem();
 };
 
 /* Einstellungen: Erinnerung (gilt pro Gerät) */
