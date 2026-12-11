@@ -66,7 +66,24 @@
 html,body{min-height:100%}
 body{background:var(--paper);color:var(--ink);font:400 16px/1.5 var(--sans);
   padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:20px 40px}
-main{max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:20px}
+main{max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:20px;position:relative}
+#head{padding-right:44px}
+.syncico{position:absolute;top:-4px;right:-6px;width:40px;height:40px;border:0;background:none;border-radius:50%;color:var(--muted);display:grid;place-items:center;padding:0}
+.syncico svg{width:26px;height:26px}
+.syncico[data-s="ok"]{color:var(--jade)}
+.syncico[data-s="error"]{color:var(--again)}
+.syncico[data-s="off"]{opacity:.55}
+.syncico[data-s="busy"] svg{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.syncico[data-s="busy"] svg{animation:none}}
+body:has(#topbar:not([hidden])) .syncico{display:none}
+.gbtn{min-height:44px}
+#acctRow{justify-content:flex-start;gap:10px;flex-wrap:wrap}
+.remopts{display:flex;flex-direction:column;gap:12px}
+.remrow{display:flex;align-items:center;gap:12px;font-size:15px}
+.remrow input{font:inherit;font-size:17px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);color-scheme:light dark}
+.remopts .danger{align-self:flex-start}
+.synced{color:var(--jade)}
 h1{font:700 26px/1.2 var(--hanzi);margin:0;text-wrap:balance}
 h1 small{font:600 15px var(--sans);color:var(--muted);margin-left:8px}
 h2{font:600 13px var(--sans);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0}
@@ -398,6 +415,7 @@ mark.hl{background:var(--jade-soft);color:inherit;border-radius:3px}
 <body>
 <main>
   <h1 id="head">字卡 <small id="headSub">Vokabelkarten · Lektion 1–8</small></h1>
+  <button class="syncico" id="syncIco" data-s="off" aria-label="Sync: nicht angemeldet" title="Sync: nicht angemeldet"></button>
   <nav class="tabs" id="tabs" role="tablist">
     <button role="tab" data-tab="setup" aria-selected="true">Üben</button>
     <button role="tab" data-tab="list" aria-selected="false">Vokabelliste</button>
@@ -500,6 +518,19 @@ mark.hl{background:var(--jade-soft);color:inherit;border-radius:3px}
       <p class="note">Bei beiden gilt: Eine Karte kommt frühestens nach 5 anderen wieder.</p></div>
     <div class="sec"><h2>Farbschema</h2>
       <div class="swatches" id="palette"></div></div>
+    <div class="sec" id="acctSec"><h2>Sync mit Google</h2>
+      <p class="note" id="acctMsg"></p>
+      <div id="gbtn" class="gbtn"></div>
+      <div class="row acct" id="acctRow" hidden><button class="danger" id="syncBtn">Jetzt synchronisieren</button><button class="danger" id="logout">Abmelden</button></div>
+      <p class="status" id="acctStatus" aria-live="polite"></p></div>
+    <div class="sec" id="remSec"><h2>Erinnerung</h2>
+      <div class="seg" id="remOn"><button data-v="off">Aus</button><button data-v="on">An</button></div>
+      <div class="remopts" id="remOpts" hidden>
+        <label class="remrow">Uhrzeit <input type="time" id="remTime" value="19:00" step="300"></label>
+        <div class="seg" id="remMode"><button data-v="none">Wenn nichts gelernt</button><button data-v="goal">Wenn Ziel nicht erreicht</button></div>
+        <button class="danger" id="remTest">Test-Benachrichtigung senden</button>
+      </div>
+      <p class="note" id="remMsg"></p></div>
     <div class="sec" id="dataSec"><h2>Daten</h2>
     <p class="note" id="sync"></p>
     <details class="xfer"><summary>Fortschritt übertragen</summary>
@@ -655,46 +686,284 @@ migrate();
 const persistLocal = () => { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch(e) {} };
 const save = () => { st.t = Date.now(); persistLocal(); scheduleSync(); };
 
-/* --- Sync über dein Claude-Konto (privat, nur du siehst diese Daten) --- */
-let remote = null, syncTimer = null, writing = false, pending = false;
-function setSync(on){
-  $("sync").textContent = on
-    ? "Fortschritt wird mit deinem Claude-Konto synchronisiert (PC und Handy)."
-    : "Dein Fortschritt wird in diesem Browser gespeichert. Für ein anderes Gerät nutze „Fortschritt übertragen“.";
+/* --- Sync über dein Google-Konto (eigener kleiner Server auf Cloudflare) --- */
+const SYNC_API = "https://zika-sync.luchshd11.workers.dev";   /* ← hier die Worker-Adresse eintragen, z. B. "https://zika-sync.deinname.workers.dev" */
+const SKEY = "zika-sync", RKEY = "zika-remind", CKEY = "zika-sync-cfg";
+const loadJ = k => { try { return JSON.parse(localStorage.getItem(k)) || null; } catch(e) { return null; } };
+let acct = loadJ(SKEY);            /* {token, email, name, v} */
+let rem = Object.assign({on: false, time: "19:00", mode: "none", endpoint: ""}, loadJ(RKEY) || {});
+let syncTimer = null, syncing = null, again = false, syncState = acct ? "busy" : "off", syncErr = "", lastSync = 0;
+const saveAcct = () => { try { acct ? localStorage.setItem(SKEY, JSON.stringify(acct)) : localStorage.removeItem(SKEY); } catch(e) {} };
+const saveRem = () => { try { localStorage.setItem(RKEY, JSON.stringify(rem)); } catch(e) {} };
+const b64uBytes = s => { s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "="; return Uint8Array.from(atob(s), c => c.charCodeAt(0)); };
+
+async function api(method, path, body){
+  const r = await fetch(SYNC_API.replace(/\/+$/, "") + path, {method, cache: "no-store",
+    headers: {"Content-Type": "application/json", ...(acct && path !== "/auth" ? {Authorization: "Bearer " + acct.token} : {})},
+    body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && acct && path !== "/auth"){
+    acct = null; saveAcct(); setSyncState("off", "Die Anmeldung ist abgelaufen, bitte neu anmelden."); renderAcct(); throw new Error("nicht angemeldet");
+  }
+  return {status: r.status, j};
 }
-function scheduleSync(){ if (!remote) return; clearTimeout(syncTimer); syncTimer = setTimeout(push, 1500); }
-async function push(){
-  if (!remote) return;
-  if (writing){ pending = true; return; }
-  writing = true;
-  try { await remote.set({t: st.t || 0, json: JSON.stringify(st)}); } catch(e) {}
-  writing = false;
-  if (pending){ pending = false; push(); }
+let cfgCache = loadJ(CKEY);
+async function getCfg(){
+  try { const r = await api("GET", "/config"); if (r.status === 200){ cfgCache = r.j; try { localStorage.setItem(CKEY, JSON.stringify(r.j)); } catch(e) {} } } catch(e) {}
+  if (!cfgCache) throw new Error("Server nicht erreichbar");
+  return cfgCache;
 }
-async function pull(){
-  if (!remote) return;
+
+/* Zwei Lernstände zusammenführen: pro Karte gewinnt die neuere Bewertung, pro Tag der höhere Zähler,
+   Einstellungen kommen vom zuletzt benutzten Gerät. „Zurücksetzen“ gilt für alles, was davor war. */
+const BOXK = ["boxes", "sbox", "xbox", "lbox"];
+function mergeState(a, b){
+  if (!b) return a;
+  const newer = (b.t || 0) > (a.t || 0) ? b : a;
+  const out = Object.assign({}, newer);
+  const R = Math.max(a.resetAt || 0, b.resetAt || 0);
+  if (R) out.resetAt = R;
+  out.mt = {};
+  for (const s of BOXK){
+    const A = a[s] || {}, B = b[s] || {}, mA = (a.mt || {})[s] || {}, mB = (b.mt || {})[s] || {}, o = {}, m = {};
+    for (const id of new Set([...Object.keys(A), ...Object.keys(B)])){
+      const ta = id in A ? (mA[id] || 0) : -1, tb = id in B ? (mB[id] || 0) : -1;
+      const useB = tb > ta || (tb === ta && newer === b), t = useB ? tb : ta;
+      if (R && t < R) continue;
+      o[id] = useB ? B[id] : A[id]; if (t > 0) m[id] = t;
+    }
+    out[s] = o; out.mt[s] = m;
+  }
+  /* ein Gerät, das vom Zurücksetzen noch nichts wusste, bringt keine alten Tage mit */
+  const cut = R ? dkey(new Date(R)) : "";
+  const clean = x => {
+    if (!R || (x.resetAt || 0) >= R) return x;
+    const dv = {};
+    for (const [dev, d] of Object.entries(x.dv || {})) dv[dev] = Object.fromEntries(Object.entries(d).filter(([, v]) => (v.t || 0) >= R));
+    return {dv, days: Object.fromEntries(Object.entries(x.days || {}).filter(([k]) => k > cut)), seen: x.seen};
+  };
+  const A = clean(a), B = clean(b);
+  /* Antworten pro Gerät und Tag: jedes Gerät zählt nur hoch, also gewinnt der höhere Wert; der Tag ist die Summe der Geräte */
+  out.dv = {};
+  for (const dev of new Set([...Object.keys(A.dv || {}), ...Object.keys(B.dv || {})])){
+    const x = (A.dv || {})[dev] || {}, y = (B.dv || {})[dev] || {}, o = out.dv[dev] = {};
+    for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) o[k] = ((y[k] || {}).n || 0) > ((x[k] || {}).n || 0) ? y[k] : x[k];
+  }
+  const dA = A.days || {}, dB = B.days || {}; out.days = {};
+  for (const k of new Set([...Object.keys(dA), ...Object.keys(dB)])) out.days[k] = Object.assign({}, !dA[k] || ((dB[k] || {}).n || 0) > (dA[k].n || 0) ? dB[k] : dA[k]);
+  const sum = {};
+  for (const dev of Object.values(out.dv)) for (const [k, v] of Object.entries(dev)){ const t = sum[k] || (sum[k] = {n: 0, r: 0}); t.n += v.n || 0; t.r += v.r || 0; }
+  for (const [k, t] of Object.entries(sum)) if (!out.days[k] || t.n > (out.days[k].n || 0)) out.days[k] = Object.assign({}, out.days[k], t);
+  out.seen = {};
+  for (const k of new Set([...Object.keys(A.seen || {}), ...Object.keys(B.seen || {})])){
+    const o = out.seen[k] = Object.assign({}, (A.seen || {})[k]);
+    for (const [id, v] of Object.entries((B.seen || {})[k] || {})) o[id] = Math.max(o[id] || 0, v);
+  }
+  out.rc = Math.max(a.rc || 0, b.rc || 0);
+  out.t = Math.max(a.t || 0, b.t || 0);
+  return out;
+}
+function applyMerged(m){
+  if (JSON.stringify(m) === JSON.stringify(st)) return;
+  st = m; st.sbox = st.sbox || {}; migrate(); persistLocal();
+  if ((st.src !== "book") !== LECT){ location.reload(); return; }
+  applyPalette();
+  if (!$("setup").hidden) renderSetup();
+  if (!$("settings").hidden || !$("stats").hidden) renderStats();
+}
+function scheduleSync(){ if (!acct || !SYNC_API) return; clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 2500); }
+function syncNow(){
+  clearTimeout(syncTimer); syncTimer = null;
+  if (!SYNC_API || !acct) return Promise.resolve();
+  if (syncing){ again = true; return syncing; }
+  if (!navigator.onLine){ setSyncState("offline"); return Promise.resolve(); }
+  setSyncState("busy");
+  syncing = (async () => {
+    try {
+      let {status, j} = await api("GET", "/data");
+      if (status !== 200) throw new Error(j.error || "Fehler " + status);
+      for (let i = 0; ; i++){
+        if (i > 4) throw new Error("zu viele gleichzeitige Änderungen");
+        const merged = mergeState(st, j.data);
+        applyMerged(merged);                      /* gleich übernehmen, ohne Pause dazwischen */
+        if (j.data && JSON.stringify(j.data) === JSON.stringify(st)){ acct.v = j.v; break; }
+        const r = await api("PUT", "/data", {data: st, v: j.v});
+        if (r.status === 200){ acct.v = r.j.v; break; }
+        if (r.status === 409){ j = r.j; continue; }
+        throw new Error(r.j.error || "Fehler " + r.status);
+      }
+      if (acct){ saveAcct(); lastSync = Date.now(); setSyncState("ok"); }
+    } catch(e) { if (acct) setSyncState(navigator.onLine ? "error" : "offline", e.message); }
+    syncing = null;
+    if (again){ again = false; syncNow(); }
+  })();
+  return syncing;
+}
+/* alte Namen weiter nutzbar */
+const push = () => syncNow();
+
+/* Symbol oben rechts */
+const CLOUD = '<path d="M7 18.5h10.2a4.3 4.3 0 0 0 .5-8.6 6 6 0 0 0-11.5 1.3A3.7 3.7 0 0 0 7 18.5z"/>';
+const SYNC_ICONS = {
+  ok: CLOUD + '<path d="M9.3 13.9l2 2 3.6-3.7"/>',
+  busy: '<path d="M20 12a8 8 0 0 1-13.7 5.6M4 12a8 8 0 0 1 13.7-5.6"/><path d="M18 3v3.6h-3.6M6 21v-3.6h3.6"/>',
+  offline: CLOUD + '<path d="M4 4l16 16"/>',
+  off: CLOUD + '<path d="M4 4l16 16"/>',
+  error: CLOUD + '<path d="M12 10.5v3M12 16.2v.1"/>'
+};
+const SYNC_TEXT = {ok: "Synchronisiert", busy: "Synchronisiere …", offline: "Offline, wird nachgeholt", off: "Sync: nicht angemeldet", error: "Sync fehlgeschlagen"};
+function setSyncState(s, msg){ syncState = s; syncErr = msg || ""; renderSyncIcon(); renderAcctStatus(); }
+function renderSyncIcon(){
+  const b = $("syncIco"); if (!b) return;
+  b.dataset.s = syncState;
+  b.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SYNC_ICONS[syncState]}</svg>`;
+  const t = SYNC_TEXT[syncState] + (syncState === "error" && syncErr ? ": " + syncErr : "");
+  b.title = t; b.setAttribute("aria-label", t);
+}
+$("syncIco").onclick = () => {
+  if (acct && (syncState === "error" || syncState === "offline")) syncNow();
+  document.querySelector('#tabs [data-tab="settings"]').click();
+  setTimeout(() => $("acctSec").scrollIntoView({block: "start", behavior: "smooth"}), 50);
+};
+
+/* Einstellungen: Konto */
+const hhmm = t => new Date(t).toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"});
+function renderAcctStatus(){
+  const el = $("acctStatus"); if (!el) return;
+  el.textContent = !acct ? (syncState === "error" ? syncErr : syncErr || "")
+    : syncState === "busy" ? "Synchronisiere …"
+    : syncState === "offline" ? "Offline – wird automatisch nachgeholt, sobald du wieder online bist."
+    : syncState === "error" ? "Sync fehlgeschlagen: " + syncErr
+    : lastSync ? "Zuletzt synchronisiert um " + hhmm(lastSync) + " Uhr." : "";
+  $("sync").textContent = acct ? "Dein Fortschritt wird über dein Google-Konto zwischen deinen Geräten abgeglichen."
+    : "Dein Fortschritt wird in diesem Browser gespeichert. Mit „Sync mit Google“ oben gleicht er sich automatisch ab, sonst geht es über „Fortschritt übertragen“.";
+}
+let gisLoad = null;
+const loadGIS = () => gisLoad || (gisLoad = new Promise((ok, no) => {
+  const sc = document.createElement("script"); sc.src = "https://accounts.google.com/gsi/client"; sc.async = true;
+  sc.onload = ok; sc.onerror = () => { gisLoad = null; no(new Error("Google-Anmeldung konnte nicht geladen werden")); };
+  document.head.appendChild(sc);
+}));
+const isDark = () => document.documentElement.classList.contains("dark") || matchMedia("(prefers-color-scheme: dark)").matches;
+async function renderAcct(){
+  const msg = $("acctMsg"), gb = $("gbtn");
+  $("acctRow").hidden = !acct;
+  renderAcctStatus(); renderSyncIcon();
+  if (!SYNC_API){
+    msg.textContent = "Noch nicht eingerichtet: In der App fehlt die Server-Adresse. Bis dahin bleibt der Fortschritt nur auf diesem Gerät.";
+    gb.hidden = true; return;
+  }
+  if (acct){
+    msg.innerHTML = `Angemeldet als <b>${esc(acct.email || acct.name || "Google-Konto")}</b>. Der Fortschritt wird automatisch abgeglichen, wenn du lernst und wenn du die App öffnest.`;
+    gb.hidden = true; gb.innerHTML = ""; return;
+  }
+  msg.textContent = "Melde dich auf Handy und PC mit demselben Google-Konto an, dann gleicht sich dein Fortschritt automatisch ab. Gespeichert werden nur Lernstand und E-Mail-Adresse.";
+  gb.hidden = false;
+  if (gb.dataset.done === (isDark() ? "d" : "l")) return;
   try {
-    const snap = await remote.get(), r = snap.exists ? snap.data() : null;
-    if (r && (r.t || 0) > (st.t || 0)){
-      st = Object.assign(st, JSON.parse(r.json)); st.sbox = st.sbox || {}; migrate(); persistLocal();
-      if ((st.src !== "book") !== LECT){ location.reload(); return; }
-      applyPalette(); if (!$("setup").hidden) renderSetup();
-    } else if (!r || (st.t || 0) > (r.t || 0)) push();
+    const cfg = await getCfg();
+    if (!cfg.clientId) throw new Error("Auf dem Server fehlt noch die Google-Client-ID");
+    await loadGIS();
+    google.accounts.id.initialize({client_id: cfg.clientId, callback: onGoogleCred, ux_mode: "popup", auto_select: false, itp_support: true});
+    gb.innerHTML = "";
+    google.accounts.id.renderButton(gb, {theme: isDark() ? "filled_black" : "outline", size: "large", shape: "pill", text: "signin_with", locale: "de", width: 260});
+    gb.dataset.done = isDark() ? "d" : "l";
+  } catch(e) { $("acctStatus").textContent = navigator.onLine ? e.message + "." : "Zum Anmelden brauchst du Internet."; }
+}
+async function onGoogleCred(resp){
+  setSyncState("busy");
+  try {
+    const r = await api("POST", "/auth", {credential: resp.credential});
+    if (r.status !== 200) throw new Error(r.j.error || "Fehler " + r.status);
+    acct = {token: r.j.token, email: r.j.email, name: r.j.name, v: 0}; saveAcct();
+    renderAcct();
+    await syncNow();
+    renderAcct(); renderRem();
+  } catch(e) { setSyncState(acct ? "error" : "off", "Anmeldung fehlgeschlagen: " + e.message); }
+}
+window.onGoogleCred = onGoogleCred;
+$("syncBtn").onclick = () => syncNow();
+$("logout").onclick = async () => {
+  if (rem.on) await remDisable();
+  try { google.accounts.id.disableAutoSelect(); } catch(e) {}
+  acct = null; saveAcct(); lastSync = 0;
+  setSyncState("off", "Abgemeldet. Dein Fortschritt bleibt auf diesem Gerät erhalten.");
+  $("gbtn").dataset.done = ""; renderAcct(); renderRem();
+};
+
+/* Einstellungen: Erinnerung (gilt pro Gerät) */
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const pushOK = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+function remNote(t){ $("remMsg").textContent = t; }
+function renderRem(){
+  $("remOn").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.v === (rem.on ? "on" : "off")));
+  $("remMode").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.v === rem.mode));
+  $("remTime").value = rem.time;
+  $("remOpts").hidden = !rem.on;
+  if (!SYNC_API) remNote("Kommt, sobald der Server eingerichtet ist.");
+  else if (!acct) remNote("Melde dich zuerst oben mit Google an. Die Erinnerung kommt als normale Benachrichtigung aufs Gerät, auch wenn die App geschlossen ist.");
+  else if (rem.on) remNote(`Jeden Tag um ${rem.time} Uhr (auf etwa 5 Minuten genau), ${rem.mode === "goal" ? "wenn dein Tagesziel noch fehlt" : "wenn du an dem Tag noch nichts gelernt hast"}. Gilt nur für dieses Gerät.`);
+  else remNote("Eine tägliche Benachrichtigung auf diesem Gerät, falls du an dem Tag noch nicht gelernt hast.");
+}
+async function remSubscribe(){
+  const cfg = await getCfg();
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: b64uBytes(cfg.vapid)});
+  const r = await api("POST", "/push/sub", {sub: sub.toJSON(), time: rem.time, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, mode: rem.mode});
+  if (r.status !== 200) throw new Error(r.j.error || "Fehler " + r.status);
+  rem.endpoint = sub.endpoint; saveRem();
+}
+async function remDisable(){
+  try {
+    const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
+    if (sub){ if (acct) await api("POST", "/push/off", {endpoint: sub.endpoint}).catch(() => {}); await sub.unsubscribe(); }
   } catch(e) {}
+  rem.on = false; rem.endpoint = ""; saveRem();
 }
-async function initSync(){
-  setSync(false);
-  if (!window.claude || !window.claude.use) return;
+$("remOn").onclick = async e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.v === "off"){ if (rem.on){ await remDisable(); } renderRem(); return; }
+  if (rem.on) return;
+  if (!SYNC_API || !acct){ renderRem(); return; }
+  if (!pushOK()){
+    remNote(isIOS ? "Auf dem iPhone geht das nur, wenn die App über Teilen → „Zum Home-Bildschirm“ installiert ist und von dort geöffnet wird (ab iOS 16.4)." : "Dieser Browser kann keine Benachrichtigungen empfangen.");
+    return;
+  }
+  remNote("Einen Moment …");
   try {
-    const [db, user] = await Promise.all([claude.use("db"), claude.use("user")]);
-    if (!db || !user) return;
-    const id = await user.id();
-    if (!id) return;
-    remote = db.doc("data/users/" + id + "/progress");
-    await pull();
-    setSync(true);
-    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") pull(); });
-  } catch(e) { remote = null; }
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted"){ remNote("Benachrichtigungen sind blockiert. Erlaube sie in den Einstellungen der App bzw. des Browsers und versuch es nochmal."); return; }
+    rem.on = true; await remSubscribe(); renderRem();
+  } catch(err) { rem.on = false; saveRem(); renderRem(); remNote("Hat nicht geklappt: " + (navigator.onLine ? err.message : "keine Internetverbindung") + "."); }
+};
+let remTimer = null;
+const remUpdate = () => { saveRem(); renderRem(); clearTimeout(remTimer);
+  if (rem.on) remTimer = setTimeout(() => remSubscribe().then(renderRem).catch(err => remNote("Nicht gespeichert: " + (navigator.onLine ? err.message : "keine Internetverbindung") + ".")), 600); };
+$("remTime").addEventListener("change", () => { if (/^\d\d:\d\d$/.test($("remTime").value)){ rem.time = $("remTime").value; remUpdate(); } });
+$("remMode").onclick = e => { const b = e.target.closest("button"); if (!b) return; rem.mode = b.dataset.v; remUpdate(); };
+$("remTest").onclick = async () => {
+  remNote("Sende …");
+  try {
+    await remSubscribe();
+    const r = await api("POST", "/push/test", {endpoint: rem.endpoint});
+    remNote(r.j.ok ? "Gesendet, sollte in ein paar Sekunden ankommen." : "Senden fehlgeschlagen (" + (r.j.error || r.j.status) + ").");
+  } catch(err) { remNote("Senden fehlgeschlagen: " + (navigator.onLine ? err.message : "keine Internetverbindung") + "."); }
+};
+
+/* eigene Geräte-Kennung (bleibt auf dem Gerät, wird nicht übertragen) */
+const DEV = (() => { try { let d = localStorage.getItem("zika-dev"); if (!d){ d = Math.random().toString(36).slice(2, 10); localStorage.setItem("zika-dev", d); } return d; } catch(e) { return "x"; } })();
+function trackDev(k, ok){ st.dv = st.dv || {}; const d = st.dv[DEV] || (st.dv[DEV] = {}), t = d[k] || (d[k] = {n: 0, r: 0}); t.n++; if (ok) t.r++; t.t = Date.now(); }
+function initSync(){
+  renderSyncIcon();
+  if (!SYNC_API) return;
+  if (acct) syncNow();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") syncNow();
+    else if (syncTimer) syncNow();            /* App geht in den Hintergrund: Ausstehendes sofort hochladen */
+  });
+  addEventListener("online", () => syncNow());
+  addEventListener("offline", () => { if (acct) setSyncState("offline"); });
 }
 
 const mkCards = D => { const out = []; D.forEach(L => {
@@ -716,7 +985,10 @@ const selected = () => CARDS.filter(c => c.u ? (st.selU || []).includes(c.l) : s
 const short = e => e.replace(/\([^)]*\)\s*/g, "").split(";")[0].trim() || e;
 const kurz = c => c.k || short(c.e);
 /* Wörter mit (teilweise) gleicher Bedeutung, z. B. 可是/但是 oder 星期日/星期天 */
-const mparts = c => new Set(kurz(c).split(/[,/;]/).map(s => s.replace(/\s*\([^)]*\)/g, "").trim()).filter(Boolean));
+/* Bedeutungsteile für „ähnliche Bedeutung“: Gender-Endungen wie Verkäufer/in, welche/r/s nicht als eigene Teile zählen */
+const mparts = c => new Set(kurz(c).replace(/\/(innen|in|r|s|e|n|er|es|en)\b/g, "").split(/[,/;]/).map(s => s.replace(/\s*\([^)]*\)/g, "").trim()).filter(s => s.length > 1 && !AMBIG.has(s)));
+/* mehrdeutige deutsche Wörter (gleich = identisch/sofort, als = Zeit/Vergleich …) machen keine Wörter ähnlich */
+const AMBIG = new Set(["gleich","als","schwer","fahren"]);
 const SYN = {};
 function buildSyn(){
   CARDS.forEach(a => { const pa = mparts(a);
@@ -737,7 +1009,8 @@ function strokeItems(cards){
 const isStroke = () => st.mode === "stroke";
 const store = () => st.mode === "stroke" ? st.sbox : st.mode === "sent" ? (st.xbox = st.xbox || {}) : st.mode === "listen" ? (st.lbox = st.lbox || {}) : st.boxes;
 const boxOf = it => store()[it.id] || 1;
-const setBox = (it, n) => { store()[it.id] = n; };
+const storeName = () => st.mode === "stroke" ? "sbox" : st.mode === "sent" ? "xbox" : st.mode === "listen" ? "lbox" : "boxes";
+const setBox = (it, n) => { store()[it.id] = n; const s = storeName(); st.mt = st.mt || {}; (st.mt[s] = st.mt[s] || {})[it.id] = Date.now(); };
 /* Satz-Items: ein Beispielsatz pro Vokabel */
 /* Satz-Items: Beispielsatz jeder Vokabel plus zusätzliche Sätze je Lektion */
 const sentItems = cards => {
@@ -846,7 +1119,7 @@ $("allU").onclick = () => {
 };
 $("reset").onclick = () => { $("confirm").hidden = false; $("reset").hidden = true; };
 $("no").onclick = () => { $("confirm").hidden = true; $("reset").hidden = false; };
-$("yes").onclick = () => { st.boxes = {}; st.sbox = {}; st.xbox = {}; st.lbox = {}; st.days = {}; st.seen = {}; st.rc = 0; save(); $("no").onclick(); renderSetup(); if (!$("stats").hidden || !$("settings").hidden) renderStats(); };
+$("yes").onclick = () => { st.boxes = {}; st.sbox = {}; st.xbox = {}; st.lbox = {}; st.days = {}; st.seen = {}; st.rc = 0; st.mt = {}; st.dv = {}; st.resetAt = Date.now(); save(); $("no").onclick(); renderSetup(); if (!$("stats").hidden || !$("settings").hidden) renderStats(); };
 
 /* --- Endlos-Übung (gemeinsam für alle Modi) --- */
 const WEIGHT = [0, 16, 8, 4, 2, 1];
@@ -943,6 +1216,7 @@ function track(ok){
   st.days = st.days || {};
   const k = dkey(), d = st.days[k] || (st.days[k] = {n:0, r:0});
   d.n++; if (ok) d.r++;
+  trackDev(k, ok);
   d.s = safeCount();
 }
 function streak(){
@@ -1090,7 +1364,7 @@ function flip(){
   flipped = true; $("card").classList.add("flipped"); $("rate").hidden = false;
   if (roundMode === "sent") return;
   $("cardEx").innerHTML = exampleHTML(cur); $("cardEx").hidden = !EX[cur.id];
-  mountStrokes($("strokes"), cur.h, false);
+  mountStrokes($("strokes"), cur.h, false, true);
 }
 $("card").onclick = flip;
 $("bAgain").onclick = () => flipped && rate(false);
@@ -1341,8 +1615,9 @@ function renderStats(){
     b.onclick = () => { if (b.dataset.v === SRC) return;
       st.src = b.dataset.v; st.t = Date.now(); persistLocal();
       /* neu laden, damit alle Modi den anderen Lernstoff benutzen (vorher noch synchronisieren) */
-      Promise.race([remote ? push() : Promise.resolve(), new Promise(r => setTimeout(r, 2500))]).finally(() => location.reload()); };
+      Promise.race([acct ? syncNow() : Promise.resolve(), new Promise(r => setTimeout(r, 2500))]).finally(() => location.reload()); };
   });
+  renderAcct(); renderRem();
   $("algoSel").querySelectorAll("button").forEach(b => {
     b.setAttribute("aria-pressed", b.dataset.v === (st.algo || "classic"));
     b.onclick = () => { st.algo = b.dataset.v; save(); renderStats(); };
@@ -1948,7 +2223,7 @@ $("xCopy").onclick = async () => {
 };
 $("xApply").onclick = () => {
   try { const o = dec($("xIn").value); if (!o.boxes) throw 0;
-    st.boxes = o.boxes; st.sbox = o.sbox || {}; if (o.days) st.days = o.days; if (o.goal) st.goal = o.goal; st.xbox = o.xbox || st.xbox || {}; st.lbox = o.lbox || st.lbox || {}; if (o.algo) st.algo = o.algo; if (o.palette){ st.palette = o.palette; applyPalette(); } save(); renderSetup(); $("xIn").value = ""; $("xMsg").textContent = "Fortschritt übernommen."; }
+    st.boxes = o.boxes; st.sbox = o.sbox || {}; if (o.days) st.days = o.days; if (o.goal) st.goal = o.goal; st.xbox = o.xbox || st.xbox || {}; st.lbox = o.lbox || st.lbox || {}; if (o.algo) st.algo = o.algo; if (o.palette){ st.palette = o.palette; applyPalette(); } { const now = Date.now(); st.mt = {}; ["boxes","sbox","xbox","lbox"].forEach(k => { st.mt[k] = {}; Object.keys(st[k] || {}).forEach(id => st.mt[k][id] = now); }); } save(); renderSetup(); $("xIn").value = ""; $("xMsg").textContent = "Fortschritt übernommen."; }
   catch(e) { $("xMsg").textContent = "Der Code ist ungültig. Kopiere ihn vollständig vom anderen Gerät."; }
 };
 

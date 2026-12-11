@@ -1,5 +1,5 @@
-const CACHE = "zika-v83";
-const CORE = ["./", "index.html", "hanzi-writer.min.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
+const CACHE = "zika-v86";
+const CORE = ["./", "index.html", "hanzi-writer.min.js", "manifest.webmanifest", "icon-192.png", "icon-512.png", "badge-96.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE))); self.skipWaiting(); });
 self.addEventListener("activate", e => {
   /* alte App-Versionen löschen, Schriften behalten */
@@ -22,6 +22,8 @@ self.addEventListener("fetch", e => {
       .catch(() => caches.open("zika-fonts").then(c => c.match(req)).then(hit => hit || Response.error())));
     return;
   }
+  /* fremde Adressen (Google-Anmeldung, Sync-Server) nie zwischenspeichern */
+  if (url.origin !== self.location.origin) return;
   /* App-Dateien: erst Netz (max. 3 s, damit Updates ankommen), sonst gespeicherte Version */
   e.respondWith(new Promise(resolve => {
     let done = false;
@@ -31,5 +33,22 @@ self.addEventListener("fetch", e => {
       clearTimeout(timer); put(CACHE, req, r.clone());
       if (!done){ done = true; resolve(r); }
     }).catch(() => { clearTimeout(timer); fallback().then(hit => { if (!done){ done = true; resolve(hit || Response.error()); } }); });
+  }));
+});
+
+/* Erinnerungen vom Sync-Server */
+self.addEventListener("push", e => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch(x) { d = {body: e.data ? e.data.text() : ""}; }
+  e.waitUntil(self.registration.showNotification(d.title || "字卡 Vokabelkarten", {
+    body: d.body || "Zeit für ein paar Karten.", icon: "icon-192.png", badge: "badge-96.png",
+    tag: "zika-reminder", renotify: true, lang: "de", data: {url: "./"}
+  }));
+});
+self.addEventListener("notificationclick", e => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({type: "window", includeUncontrolled: true}).then(cs => {
+    const c = cs.find(c => c.url.startsWith(self.registration.scope));
+    return c ? c.focus() : self.clients.openWindow("./");
   }));
 });
