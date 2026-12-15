@@ -153,6 +153,15 @@ body:has(#exam:not([hidden])) .syncico{display:none}
 .eparts>span{display:flex;justify-content:space-between;gap:10px;border-bottom:1px dotted var(--line);padding:2px 0}
 .selfg button{font-size:14px}
 #xGrade.fail{color:var(--again)}
+.gw{display:inline-flex;flex-direction:column;align-items:center;vertical-align:top;line-height:1.15;margin:0 3px;max-width:6.4em}
+.gh{border-bottom:1.5px dotted var(--jade)}
+.gw .gh{color:var(--ink)}
+.gw small{font:500 10.5px/1.2 var(--sans);color:var(--muted);white-space:normal;text-align:center;max-width:6.2em;overflow-wrap:anywhere}
+.gw .gp{color:var(--jade);font-weight:600;margin-top:2px}
+.ltext p{line-height:1.9}
+#exam .ltext{max-height:60vh}
+.gw-key{font-weight:500;text-transform:none;letter-spacing:0}
+.gw-key .gh{border-bottom:1.5px dotted var(--jade);font-family:var(--hanzi)}
 .opt.sel{border-color:var(--jade);background:var(--jade-soft)}
 .score{display:flex;align-items:baseline;justify-content:center;gap:10px;flex-wrap:wrap}
 .score b{font:700 56px/1 var(--sans);font-variant-numeric:tabular-nums}
@@ -1910,6 +1919,7 @@ function pyScore(given, answer, syl){
 
 /* Wörter der Vorlesung (immer, egal welcher Lernstoff eingestellt ist) */
 const XC = mkCards(DATA_V);
+const LECTW = new Set(XC.flatMap(c => c.h.split(/[（）()\/\s…]+/).filter(Boolean)));
 const isNameCard = c => /Vorname|Personenname|Familienname|\(Name|Hotel/.test(c.e);
 function examTasks(){
   const tasks = [];
@@ -2001,13 +2011,32 @@ function gapHTML(s){ return esc(s).replace(/＿/g, '<span class="gap">&nbsp;</sp
 function glossHTML(gl){
   return gl.length ? `<div class="gloss"><span class="lt">Wörter außerhalb der Vorlesung</span>${gl.map(([h, p, d]) => `<span><b lang="zh-Hant">${esc(h)}</b> ${esc(p)} – ${esc(d)}</span>`).join("")}</div>` : "";
 }
+/* Wörter außerhalb der Vorlesung direkt im Text: Pinyin und Deutsch klein darunter */
+function glossed(text, gl, seen){
+  const ws = gl.slice().sort((a, b) => b[0].length - a[0].length);
+  let out = "", i = 0;
+  while (i < text.length){
+    const g = ws.find(([h]) => text.startsWith(h, i));
+    /* steht hier ein mindestens gleich langes Vorlesungswort (z. B. 大衣, 小姐), bleibt es unmarkiert */
+    let lw = 0; for (let n = 6; n > 0 && !lw; n--) if (LECTW.has(text.substr(i, n))) lw = n;
+    if (lw && (!g || lw >= g[0].length)){ out += esc(text.substr(i, lw)); i += lw; continue; }
+    if (g){
+      /* Namen nur beim ersten Mal erklären */
+      const again = seen && /\(Name\)/.test(g[2]) && seen.has(g[0]); if (seen) seen.add(g[0]);
+      out += again ? `<span class="gh">${esc(g[0])}</span>` : `<span class="gw"><span class="gh">${esc(g[0])}</span><small class="gp">${esc(g[1])}</small><small class="gd">${esc(g[2])}</small></span>`;
+      i += g[0].length; }
+    else { out += esc(text[i]); i++; }
+  }
+  return out;
+}
 function readTextHTML(x){
-  return `<div class="ltext" lang="zh-Hant"><span class="lt">L${x.l} · ${esc(x.title)}</span>${x.intro ? `<p class="li">${esc(x.intro)}</p>` : ""}${x.lines.map(z => {
+  const gl = x.gl, seen = new Set();
+  return `<div class="ltext" lang="zh-Hant"><span class="lt">L${x.l} · ${esc(x.title)}${gl.length ? ` · <span class="gw-key"><span class="gh">詞</span> = nicht in der Vorlesung</span>` : ""}</span>${x.intro ? `<p class="li">${glossed(x.intro, gl, seen)}</p>` : ""}${x.lines.map(z => {
     const m = z.match(/^([^：]{1,6})：(.*)$/);
-    return m ? `<p><b>${esc(m[1])}：</b>${esc(m[2])}</p>` : `<p>${esc(z)}</p>`; }).join("")}</div>${glossHTML(x.gl)}`;
+    return m ? `<p><b>${glossed(m[1], gl, seen)}：</b>${glossed(m[2], gl, seen)}</p>` : `<p>${glossed(z, gl, seen)}</p>`; }).join("")}</div>`;
 }
 function listenBtns(lines){
-  const j = esc(JSON.stringify(lines));
+  const j = esc(JSON.stringify(lines)).replace(/"/g, "&quot;");
   return `<div class="listen"><button class="say lg xsay" data-lines="${j}" aria-label="Anhören">${SPK}</button><button class="slow xsay" data-lines="${j}" data-rate=".55">Langsam</button></div>`;
 }
 document.addEventListener("click", e => {
@@ -2054,7 +2083,7 @@ function showExamTask(){
     card += `<span class="sentde">${esc(t.de)} <span class="hint" lang="zh-Hant">（${esc(t.hint)}）</span></span>`;
     body = `<input class="xin" id="xIn" type="text" lang="zh-Hant" autocomplete="off" aria-label="Übersetzung">`;
   } else if (t.type === "read"){
-    card += readTextHTML(t.text) + `<span class="xstmt" lang="zh-Hant">（　）${esc(t.stmt)}</span>`;
+    card += readTextHTML(t.text) + `<span class="xstmt" lang="zh-Hant">（　）${glossed(t.stmt, t.text.gl)}</span>`;
     t.options = [true, false]; body = choice(["R · richtig", "F · falsch"], false);
   }
   $("xCard").innerHTML = card; $("xBody").innerHTML = body;
